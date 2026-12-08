@@ -58,6 +58,102 @@ class BuildJobTests(unittest.TestCase):
         proposal = self.runtime.get(self.core, 'owner', job['proposal'])
         return job, proposal
 
+    def test_auto_candidate_syntax_failure_continues_same_job_before_review(self):
+        from jarvis_runtime.responses import ProviderResponseValidationError
+
+        complete = self.provider.complete
+        attempts = []
+
+        def generate(system, context, schema):
+            attempts.append(json.loads(context))
+            if len(attempts) == 1:
+                raise ProviderResponseValidationError('Candidate TypeScript syntax check failed')
+            return complete(system, context, schema)
+
+        self.provider.complete = generate
+        self.runtime.providers['catalogue_auto_fixture'] = self.provider
+        original = self.create(provider='catalogue_auto_fixture', auto_accept=False)
+        recovered = False
+        for _ in range(10):
+            job = self.tick()
+            if job['cycle'] == 2 and job['calls'] == 1 and not recovered:
+                self.core.close()
+                self.core = Core(self.database, clock=lambda: self.now)
+                self.jobs = BuildJobs(self.runtime)
+                recovered = True
+            if job['state'] == 'waiting_review':
+                break
+        self.assertTrue(recovered)
+        self.assertEqual('waiting_review', job['state'])
+        self.assertEqual(original['id'], job['id'])
+        self.assertEqual(2, job['calls'])
+        self.assertEqual(job['cycles'][0]['baseline_task'], job['cycles'][1]['baseline_task'])
+        self.assertEqual('candidate_typescript_syntax',
+                         attempts[-1]['diagnostics']['generation_retry']['validation_failure'])
+        self.assertIn('no diff markers',
+                      attempts[-1]['diagnostics']['generation_retry']['correction_guidance'])
+        self.assertEqual([], self.workspace.diff()['changes'])
+        proposal = self.runtime.get(self.core, 'owner', job['proposal'])
+        self.jobs.accept(self.core, 'owner', job['id'], proposal['context_sha256'],
+                         checksum(proposal['response']))
+        for _ in range(10):
+            job = self.tick()
+            if job['state'] == 'completed':
+                break
+        self.assertEqual('completed', job['state'], job)
+        self.assertEqual(original['id'], job['id'])
+        self.assertEqual(2, len(attempts))
+        self.assertIn('return 42', self.workspace.read('app.py')['content'])
+        self.assertIn('return 41', (self.source / 'app.py').read_text())
+
+    def test_exhausted_auto_candidate_retains_validation_checkpoint(self):
+        from jarvis_runtime.responses import ProviderResponseValidationError
+
+        def generate(*args):
+            raise ProviderResponseValidationError('Candidate TypeScript syntax check failed')
+
+        self.provider.complete = generate
+        self.runtime.providers['catalogue_auto_fixture'] = self.provider
+        original = self.create(provider='catalogue_auto_fixture', auto_accept=False,
+                               max_calls=1, max_cycles=1)
+        for _ in range(8):
+            job = self.tick()
+            if job['state'] == 'budget_limited':
+                break
+        self.assertEqual('budget_limited', job['state'])
+        self.assertEqual(original['id'], job['id'])
+        self.assertEqual('candidate_validation_checkpoint', job['summary']['reason'])
+        self.assertEqual('candidate_typescript_syntax', job['summary']['validation_failure'])
+        self.assertIsNotNone(job['baseline_task'])
+        self.assertIsNotNone(job['proposal'])
+        self.assertEqual([], self.workspace.diff()['changes'])
+
+    def test_auto_candidate_retries_output_limit_with_smaller_edit_guidance(self):
+        from jarvis_runtime.responses import IncompleteResponse
+
+        complete = self.provider.complete
+        attempts = []
+        def generate(system, context, schema):
+            attempts.append(json.loads(context))
+            if len(attempts) == 1:
+                raise IncompleteResponse(output_limited=True)
+            return complete(system, context, schema)
+
+        self.provider.complete = generate
+        self.runtime.providers['catalogue_auto_fixture'] = self.provider
+        original = self.create(provider='catalogue_auto_fixture', auto_accept=False)
+        for _ in range(10):
+            job = self.tick()
+            if job['state'] == 'waiting_review':
+                break
+        self.assertEqual('waiting_review', job['state'])
+        self.assertEqual(original['id'], job['id'])
+        self.assertEqual(job['cycles'][0]['baseline_task'], job['cycles'][1]['baseline_task'])
+        feedback = attempts[-1]['diagnostics']['generation_retry']
+        self.assertEqual('provider_output_limit', feedback['failure'])
+        self.assertIn('small disjoint edits', feedback['correction_guidance'])
+        self.assertEqual([], self.workspace.diff()['changes'])
+
     def revise_fixture(self, job, proposal, **overrides):
         args = dict(proposal_id=proposal['id'], context_sha256=proposal['context_sha256'],
                     response_sha256=checksum(proposal['response']), feedback='Please correct the edge cases.', allow_model_call=True)

@@ -13,11 +13,12 @@ import urllib.request
 import unittest
 import sqlite3
 from unittest.mock import patch
-from migration_fixture import remove_post_v8_schema
-
 REPO = Path(__file__).resolve().parents[3]
 for source in ('services/core/src', 'workers/coding/src', 'packages/agent-runtime/src'):
     sys.path.insert(0, str(REPO / source))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from migration_fixture import remove_post_v8_schema
 from fastapi.testclient import TestClient
 from jarvis_core import Core, Conflict, Denied
 from jarvis_core.api import Credential, create_app

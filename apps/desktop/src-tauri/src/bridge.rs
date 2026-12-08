@@ -276,6 +276,25 @@ fn route(request: &CoreRequest) -> Result<(Method, String, bool), BridgeError> {
             ),
             false,
         ),
+        "coding_connections" => (
+            get,
+            format!("/v1/projects/{}/coding-connections", identifier(&request.project)?),
+            false,
+        ),
+        "coding_goal" => (
+            post,
+            format!("/v1/conversations/{}/coding-commands", identifier(&request.id)?),
+            false,
+        ),
+        "coding_goal_status" => (
+            post,
+            format!(
+                "/v1/conversations/{}/coding-tasks/{}/observe",
+                identifier(&request.id)?,
+                identifier(&request.project)?
+            ),
+            false,
+        ),
         "coding_history" => (
             get,
             format!(
@@ -606,6 +625,17 @@ mod tests {
         assert!(path.contains("/coding-history?before=0"));
         assert!(!worker);
         let mut invalid = request("coding_history");
+        invalid.id = Some("../other".into());
+        assert!(route(&invalid).is_err());
+        let (method, path, worker) = route(&request("coding_connections")).unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(path, format!("/v1/projects/{}/coding-connections", "a".repeat(32)));
+        assert!(!worker);
+        let (method, path, worker) = route(&request("coding_goal")).unwrap();
+        assert_eq!(method, Method::POST);
+        assert_eq!(path, format!("/v1/conversations/{}/coding-commands", "b".repeat(32)));
+        assert!(!worker);
+        let mut invalid = request("coding_goal");
         invalid.id = Some("../other".into());
         assert!(route(&invalid).is_err());
         for (action, suffix, method) in [

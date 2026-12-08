@@ -7,11 +7,12 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch, MagicMock
-from migration_fixture import remove_post_v8_schema
-
 REPO = Path(__file__).resolve().parents[3]
 for source in ('services/core/src', 'workers/coding/src', 'packages/agent-runtime/src'):
     sys.path.insert(0, str(REPO / source))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from migration_fixture import remove_post_v8_schema
 
 from fastapi.testclient import TestClient
 from jarvis_core import Core, Conflict, Denied
@@ -702,6 +703,30 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(0, request['temperature'])
             self.assertEqual('system\nRequired output JSON Schema:\n{}', request['messages'][0]['content'])
             self.assertEqual('{}', request['messages'][1]['content'])
+
+    def test_groq_limits_reasoning_only_for_supported_line_anchored_patches(self):
+        schema = {'properties': {'patches': {'items': {'properties': {
+            'start_line': {'type': 'integer'},
+        }}}}}
+        with patch('groq.Groq') as factory:
+            create = factory.return_value.__enter__.return_value.chat.completions.create
+            create.return_value = MagicMock(
+                usage=None, choices=[MagicMock(finish_reason='stop', message=MagicMock(content='{}'))])
+            for model in ('openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'fixture-model'):
+                with self.subTest(model=model):
+                    provider = OnlineProvider('groq', model, 'fixture-key')
+                    provider.complete('system', '{}', {})
+                    self.assertNotIn('reasoning_effort', create.call_args.kwargs)
+                    self.assertEqual({'type': 'json_object'}, create.call_args.kwargs['response_format'])
+                    provider.complete('system', '{}', schema)
+                    request = create.call_args.kwargs
+                    self.assertNotIn('response_format', request)
+                    if model.startswith('openai/gpt-oss-'):
+                        self.assertEqual('low', request['reasoning_effort'])
+                        self.assertIs(request['include_reasoning'], False)
+                    else:
+                        self.assertNotIn('reasoning_effort', request)
+                        self.assertNotIn('include_reasoning', request)
 
     def test_gemini_disables_retry_and_validates_completion(self):
         with patch('google.genai.Client') as factory:

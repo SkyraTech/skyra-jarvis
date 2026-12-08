@@ -1046,6 +1046,20 @@ export async function fixtureRequest(input: Request): Promise<unknown> {
         run.position = 4;
       }
       return structuredClone(run);
+    case 'coding_connections':
+      return { connections: new URLSearchParams(location.search).has('autoCoding') ? [{
+        id: 'demo-auto-connection', credential_matches: true, state: 'active',
+        remaining_calls: 4, template: { provider: 'catalogue_auto_fixture', max_calls: 4 },
+      }] : [] };
+    case 'coding_goal': {
+      const intent = input.body as { request_id: string };
+      if (!intent?.request_id) throw new Error('Missing goal intent');
+      return { task: { task_id: intent.request_id, state: 'queued' } };
+    }
+    case 'coding_goal_status':
+      return { task: new URLSearchParams(location.search).has('truncatedCoding')
+        ? { state: 'budget_limited', phase: 'propose', checkpoint_reason: 'candidate_output_checkpoint' }
+        : { state: 'running', phase: 'baseline' } };
     case 'coding_history':
       return {
         conversation: input.id,

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from build_e2e import AuditedProvider, provider_settings, SourceWindowProvider
+from build_e2e import AuditedProvider, provider_settings, SourceWindowProvider, LineAnchoredSourceProvider
 
 
 class ProviderSettingsTests(unittest.TestCase):
@@ -24,6 +24,39 @@ class ProviderSettingsTests(unittest.TestCase):
 
 
 class SourceWindowTests(unittest.TestCase):
+    def test_line_anchors_restore_exact_source_and_reject_protected_or_hidden_lines(self):
+        from jarvis_runtime.runtime import HOST_BOUND_SCHEMA
+
+        class Provider:
+            def complete(self, system, context, schema):
+                return json.dumps({'patches': [self.patch]}), {}
+
+        provider = Provider()
+        context = json.dumps({'edit_protocol': 'host-bound-v2', 'files': [
+            {'path': 'source.ts', 'content': 'hidden\r\n  old\r\nlast', 'protected': False},
+            {'path': 'test.ts', 'content': 'protected\r\n', 'protected': True},
+        ]})
+        with tempfile.TemporaryDirectory() as directory:
+            wrapper = LineAnchoredSourceProvider(provider, Path(directory),
+                {'source.ts': [[2, 2]], 'test.ts': 'all'})
+            provider.patch = dict(path='source.ts', start_line=2, end_line=2, new='  new\r\n')
+            text, _ = wrapper.complete('system', context, HOST_BOUND_SCHEMA)
+            self.assertEqual(json.loads(text)['patches'], [
+                {'path': 'source.ts', 'old': '  old\r\n', 'new': '  new\r\n'},
+            ])
+            for path, line in [('source.ts', 1), ('test.ts', 1)]:
+                provider.patch.update(path=path, start_line=line, end_line=line)
+                with self.assertRaises(ValueError):
+                    wrapper.complete('system', context, HOST_BOUND_SCHEMA)
+            duplicate = json.loads(context)
+            duplicate['files'][0]['content'] = 'hidden\r\n  old\r\nmarker\r\n  old\r\n'
+            wrapper.views = {'source.ts': [[2, 3]]}
+            provider.patch.update(path='source.ts', start_line=2, end_line=2)
+            text, _ = wrapper.complete('system', json.dumps(duplicate), HOST_BOUND_SCHEMA)
+            self.assertEqual(json.loads(text)['patches'], [
+                {'path': 'source.ts', 'old': '  old\r\nmarker\r\n', 'new': '  new\r\nmarker\r\n'},
+            ])
+
     def test_explicit_whole_file_view_tracks_created_source_without_scope_or_cap_expansion(self):
         with tempfile.TemporaryDirectory() as directory:
             wrapper=SourceWindowProvider(object(),Path(directory),{'created.ts':'all'},max_context_bytes=1024)

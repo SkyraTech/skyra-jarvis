@@ -57,15 +57,20 @@ class OnlineProvider:
         # actual host-owned shape so the model is not asked to follow an absent schema.
         output_system = system + '\nRequired output JSON Schema:\n' + json.dumps(
             schema, separators=(',', ':'), allow_nan=False)
+        patch_fields = schema.get('properties', {}).get('patches', {}).get('items', {}).get('properties', {})
+        # The host validates line anchors and JSON locally. Groq JSON mode can
+        # reject a generated line-anchored patch before that validation runs.
+        output_format = {} if 'start_line' in patch_fields else {'response_format': {'type': 'json_object'}}
+        reasoning = {}
+        if 'start_line' in patch_fields and self.model in {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}:
+            reasoning = {'reasoning_effort': 'low', 'include_reasoning': False}
         if self.force_official_endpoint and os.environ.get('GROQ_CUSTOM_HEADERS'):
             raise ValueError('Custom environment headers are not permitted for a pinned provider')
         with Groq(api_key=self._key, timeout=self.timeout, max_retries=0,
                   **({'base_url':'https://api.groq.com'} if self.force_official_endpoint else {})) as client:
             response = client.chat.completions.create(model=self.model,
                 messages=[{'role': 'system', 'content': output_system}, {'role': 'user', 'content': context}],
-                # JSON mode supports existing Llama models as well as newer schema models.
-                # The runtime always validates the exact schema and patch semantics locally.
-                response_format={'type': 'json_object'}, max_completion_tokens=self.max_output_tokens,
+                **output_format, **reasoning, max_completion_tokens=self.max_output_tokens,
                 temperature=0,
                 stream=False)
             usage = response.usage

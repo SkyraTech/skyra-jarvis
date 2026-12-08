@@ -294,6 +294,44 @@ test('exact-action approval can be rejected without widening permissions', async
   await expect(page.getByText('No pending approval requests.')).toBeVisible();
 });
 
+test('conversation submits a coding goal through the approved Auto connection', async ({ page }) => {
+  await page.goto('/?preview=1&autoCoding=1');
+  await page.getByRole('button', { name: '◌ Conversations' }).click();
+  await page.getByRole('button', { name: /Conversation demo-con/ }).click();
+  const panel = page.getByRole('region', { name: 'Coding goal' });
+  await panel.getByLabel('Goal and acceptance criteria').fill('Refresh visual results when a run finishes.');
+  await panel.getByRole('button', { name: 'Send to Skyra Code' }).click();
+  await expect(panel.getByRole('status')).toContainText('Coding goal accepted · queued');
+  await expect(panel.getByLabel('Goal and acceptance criteria')).toBeEmpty();
+  await panel.getByRole('button', { name: 'Refresh goal status' }).click();
+  await expect(panel.getByRole('status')).toContainText('running · baseline');
+  await page.reload();
+  await page.getByRole('button', { name: '◌ Conversations' }).click();
+  await page.getByRole('button', { name: /Conversation demo-con/ }).click();
+  await panel.getByRole('button', { name: 'Refresh goal status' }).click();
+  await expect(panel.getByRole('status')).toContainText('running · baseline');
+});
+
+test('conversation restores a truncated coding goal checkpoint', async ({ page }) => {
+  await page.goto('/?preview=1&autoCoding=1&truncatedCoding=1');
+  const openConversation = async () => {
+    await page.getByRole('button', { name: '◌ Conversations' }).click();
+    await page.getByRole('button', { name: /Conversation demo-con/ }).click();
+  };
+  await openConversation();
+  const panel = page.getByRole('region', { name: 'Coding goal' });
+  await panel.getByLabel('Goal and acceptance criteria').fill('Refresh visual results when a run finishes.');
+  await panel.getByRole('button', { name: 'Send to Skyra Code' }).click();
+  await expect(panel.getByRole('status')).toContainText('Coding goal accepted');
+  await page.reload();
+  await openConversation();
+  await panel.getByRole('button', { name: 'Refresh goal status' }).click();
+  await expect(panel.getByRole('status')).toHaveText(
+    'Coding goal paused at a checkpoint · Model response was truncated',
+  );
+  await expect(panel.getByLabel('Goal and acceptance criteria')).toBeEmpty();
+});
+
 test('conversation treats markup as text and stores a user message', async ({ page }) => {
   await page.goto('/?preview=1');
   await page.getByRole('button', { name: '◌ Conversations' }).click();

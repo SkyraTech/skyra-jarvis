@@ -12,6 +12,7 @@ from jarvis_core.limits import (SELECTED_CONTEXT_FILES, PROPOSAL_CONTEXT_BYTES,
 from skyra_coding.workflow import CodingWorkflow
 from .responses import parse_object, validate_usage, failure_code, failure_usage, validation_code, validation_failure
 from .providers import generation_settings
+from .responses import ProviderResponseValidationError
 
 
 def encoded(value):
@@ -375,6 +376,8 @@ class RepairRuntime:
             self._fresh(core, actor, data)
         except Exception as exc:
             # Provider errors may contain credentials or prompts. Persist no raw exception/output.
+            if stage == 'provider' and isinstance(exc, ProviderResponseValidationError):
+                stage = 'validation'
             reported = failure_usage(exc) if stage == 'provider' else None
             if reported is not None: safe_usage = encoded(reported)
             code = {'provider': 'generation_failed', 'validation': 'invalid_model_response',

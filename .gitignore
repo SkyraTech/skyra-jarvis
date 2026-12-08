@@ -92,3 +92,9 @@ coverage/
 
 # Local operational LogHub output (not canonical history)
 logs/
+
+# Local environments, caches and generated output
+.tmp/
+.cache/
+.pnpm-store/
+apps/desktop/src-tauri/gen/

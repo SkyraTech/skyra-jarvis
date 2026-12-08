@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 import time
 import hashlib
+import tempfile
+import re
 
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = REPO.parent / 'skyra-e2e-suite'
@@ -25,6 +27,7 @@ MODEL = 'gemini-3.5-flash-lite'
 
 class SourceWindowProvider:
     """Reduce outgoing source text only; runtime still validates against full admitted files."""
+    patch_guidance = 'Use unique exact old text from one excerpt.'
     def __init__(self, provider, root, views, *, max_context_bytes=24000, max_diagnostic_bytes=None):
         if type(max_context_bytes) is not int or not 1024 <= max_context_bytes <= 24000:
             raise ValueError('Reviewed source-view byte cap must be within1024..24000')
@@ -68,7 +71,7 @@ class SourceWindowProvider:
             raise ContextBudgetExceeded()
         return projected
     def complete(self, system, context, schema):
-        projected=self.project(context)
+        projected=self.wire_view(self.project(context))
         entry={'kind':'reviewed_outgoing_source_view','full_context_sha256':review_checksum(json.loads(context)),
                'sent_context_sha256':review_checksum(json.loads(projected)),
                'views_sha256':review_checksum(self.views),'bytes':len(projected.encode()),
@@ -77,7 +80,194 @@ class SourceWindowProvider:
                'extra_instruction':'host source excerpt guidance; no tools or scope expansion'}
         folder=self.root/'source-views';folder.mkdir(exist_ok=True)
         (folder/(str(time.time_ns())+'.json')).write_text(json.dumps(entry,indent=2),encoding='utf-8')
-        return self.provider_impl.complete(system+'\nFile excerpts are partial views of admitted source, not complete files. Use unique exact old text from one excerpt. Never replace a whole file with joined excerpts. Metadata-only records grant no additional edit or read scope. A marked diagnostic excerpt omits repeated log bytes; full evidence remains local and its digest is retained. Omitted output never implies a pass. The host validates every patch against full original source and protected tests.',projected,schema)
+        return self.provider_impl.complete(system+'\nFile excerpts are partial views of admitted source, not complete files. '+self.patch_guidance+' Never replace a whole file with joined excerpts. Metadata-only records grant no additional edit or read scope. A marked diagnostic excerpt omits repeated log bytes; full evidence remains local and its digest is retained. Omitted output never implies a pass. The host validates every patch against full original source and protected tests.',projected,schema)
+
+    def wire_view(self, projected):
+        return projected
+
+
+class LineAnchoredSourceProvider(SourceWindowProvider):
+    """Translate edits anchored to disclosed lines into canonical exact-text patches."""
+    patch_guidance = ('For patches, use inclusive absolute start_line and end_line within a single '
+                      'displayed excerpt and provide new replacement text. This overrides instructions '
+                      'to copy old text. The number before each vertical bar is the exact line '
+                      'number. Omit that prefix and preserve the selected lines’ final newline.')
+
+    def wire_view(self, projected):
+        data = json.loads(projected)
+        for record in data['files']:
+            for excerpt in record['excerpts']:
+                excerpt['content'] = ''.join(
+                    f'{line_number}|{line}'
+                    for line_number, line in enumerate(
+                        excerpt['content'].splitlines(keepends=True), excerpt['start_line']))
+        numbered = json.dumps(data, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+        if len(numbered.encode()) > self.max_context_bytes:
+            from jarvis_runtime.responses import ContextBudgetExceeded
+            raise ContextBudgetExceeded()
+        return numbered
+
+    def complete(self, system, context, schema):
+        if json.loads(context).get('edit_protocol') != 'host-bound-v2':
+            raise ValueError('Line anchors require the host-bound patch protocol')
+        items = schema['properties']['patches']['items']
+        fields = {
+            'path': {'type': 'string'}, 'new': {'type': 'string'},
+            'start_line': {'type': 'integer'}, 'end_line': {'type': 'integer'},
+        }
+        wire_schema = {**schema, 'properties': {**schema['properties'],
+            'patches': {**schema['properties']['patches'],
+                'items': {**items, 'properties': fields, 'required': list(fields)}}}}
+        context_data = json.loads(context)
+        review = context_data.get('diagnostics', {}).get('proposal_review')
+        if isinstance(review, dict) and 'previous_response' in review:
+            previous = review.pop('previous_response')
+            review['previous_response_sha256'] = review_checksum(previous)
+            review['previous_response_omitted'] = True
+        context_data['schema'] = wire_schema
+        prepared = json.dumps(context_data)
+        projected = json.loads(self.project(prepared))
+        edits = {row['path']: row['excerpts'] for row in projected['files'] if not row['protected']}
+        originals = {row['path']: row['content'] for row in context_data['files'] if not row['protected']}
+        ranges = {path: [[part['start_line'], part['end_line']] for part in excerpts]
+                  for path, excerpts in edits.items() if excerpts}
+        text, usage = super().complete(
+            system + '\nOnly these patch ranges are editable: ' + json.dumps(ranges, separators=(',', ':')),
+            prepared, wire_schema)
+        from jarvis_runtime.responses import ProviderResponseValidationError, parse_object
+        try:
+            response = parse_object(text, 96000)
+        except ValueError:
+            raise ProviderResponseValidationError('Invalid line-anchored response JSON') from None
+        patches = response.get('patches')
+        if not isinstance(patches, list):
+            raise ProviderResponseValidationError('Invalid line-anchored patch list')
+        for patch in patches:
+            if not isinstance(patch, dict) or set(patch) != set(fields):
+                raise ProviderResponseValidationError('Invalid line-anchored patch')
+            path, start, end = patch['path'], patch['start_line'], patch['end_line']
+            if not isinstance(path, str) or type(start) is not int or type(end) is not int:
+                raise ProviderResponseValidationError('Invalid patch line anchor')
+            excerpt = next((part for part in edits.get(path, [])
+                            if part['start_line'] <= start <= end <= part['end_line']), None)
+            if excerpt is None:
+                raise ProviderResponseValidationError('Patch line anchor outside editable source excerpt')
+            lines = excerpt['content'].splitlines(keepends=True)
+            offset = excerpt['start_line']
+            first, last = start - offset, end - offset + 1
+            if not isinstance(patch['new'], str):
+                raise ProviderResponseValidationError('Invalid line-anchored patch')
+            original = originals[path]
+            left, right = first, last
+            while True:
+                old = ''.join(lines[left:right])
+                found = original.find(old)
+                if old and found >= 0 and original.find(old, found + 1) < 0:
+                    break
+                if left > 0:
+                    left -= 1
+                elif right < len(lines):
+                    right += 1
+                else:
+                    raise ProviderResponseValidationError('Line anchor is ambiguous in the snapshot')
+            patch['old'] = old
+            patch['new'] = ''.join(lines[left:first]) + patch['new'] + ''.join(lines[last:right])
+            del patch['start_line'], patch['end_line']
+        if self.syntax_check is not None:
+            self.syntax_check(originals, patches)
+        return json.dumps(response, ensure_ascii=False), usage
+
+    syntax_check = None
+
+
+def candidate_typescript_check(toolchain, originals, patches, *, dashboard_workspace=None):
+    """Check the candidate using the pinned compiler in a disposable snapshot."""
+    from skyra_coding.workspace import canonical_edit, relative
+    from jarvis_runtime.responses import ProviderResponseValidationError
+
+    candidates = {}
+    for patch in patches:
+        path = patch['path']
+        if Path(path).suffix not in {'.ts', '.tsx'}:
+            continue
+        original = originals[path]
+        old, new = canonical_edit(original, patch['old'], patch['new'])
+        start = original.index(old)
+        candidates.setdefault(path, []).append((start, start + len(old), new))
+    if not candidates:
+        return
+
+    tools = verify_typescript(toolchain)
+    with tempfile.TemporaryDirectory(prefix='skyra-syntax-') as directory:
+        root = Path(directory)
+        source = root / 'source'
+        source.mkdir()
+        for path, edits in candidates.items():
+            text = originals[path]
+            boundary = len(text)
+            for start, end, replacement in sorted(edits, reverse=True):
+                if end > boundary:
+                    raise ProviderResponseValidationError('Candidate syntax edits overlap')
+                text = text[:start] + replacement + text[end:]
+                boundary = start
+            target = source / relative(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(text.encode('utf-8'))
+        paths = tuple(candidates)
+        flags = ('--noEmit', '--noCheck', '--noResolve')
+        if dashboard_workspace is not None:
+            prefix = 'apps/dashboard/src/'
+            paths = tuple(path for path in dashboard_workspace.selected
+                          if path.startswith(prefix) and Path(path).suffix in {'.ts', '.tsx'})
+            if not set(candidates) <= set(paths):
+                raise ValueError('Candidate falls outside the registered dashboard')
+            for path in paths:
+                if path in candidates:
+                    continue
+                record = dashboard_workspace.read(path)
+                if record['sha256'] != dashboard_workspace.original_hashes[path]:
+                    raise RuntimeError('Dashboard typecheck input changed')
+                target = source / relative(path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(record['content'].encode('utf-8'))
+            dependencies = Path(json.loads(dashboard_workspace.read(
+                '.skyra/frontend-execution-env.json')['content'])['node_modules'])
+            declarations = {}
+            for package in ('button', 'app-shell'):
+                name = '@skyra-tech-platform/' + package
+                target = f'platform-types/{package}.d.ts'
+                output = source / target
+                output.parent.mkdir(exist_ok=True)
+                output.write_bytes((dependencies / name / 'dist/index.d.ts').read_bytes())
+                declarations[name] = ['./' + target]
+            config = {
+                'compilerOptions': {'noEmit': True, 'strict': True, 'target': 'ES2022',
+                    'module': 'ESNext', 'moduleResolution': 'Bundler', 'types': [],
+                    'lib': ['ES2022', 'DOM', 'DOM.Iterable'], 'verbatimModuleSyntax': True,
+                    'erasableSyntaxOnly': True, 'noUncheckedIndexedAccess': True,
+                    'noUncheckedSideEffectImports': False, 'paths': declarations},
+                'files': list(paths),
+            }
+            (source / 'tsconfig.json').write_text(json.dumps(config), encoding='utf-8')
+            paths += ('tsconfig.json', *(value[0][2:] for value in declarations.values()))
+            flags = ('--project', 'tsconfig.json')
+        snapshot = Workspace.snapshot(source, root / 'snapshot', paths)
+        args = flags if dashboard_workspace is not None else (*flags, *paths)
+        profile = NativeProfile('candidate-syntax',
+            (tools['compiler'], *args), paths, 20)
+        result = NativeExecutor([profile], owner_enabled=True).run(snapshot, profile.name)
+        if (not result['cleanup_confirmed'] or result['output_truncated']
+                or result['termination'] is not None or result['exit_code'] is None):
+            raise RuntimeError('Candidate compiler execution could not be verified')
+        if not result['passed']:
+            if dashboard_workspace is not None:
+                codes = set(re.findall(r'\berror TS(\d{4}):', result['output']))
+                if codes & {'2304', '2305', '2307', '2552'}:
+                    raise ProviderResponseValidationError('Candidate dashboard has an unresolved symbol')
+                if codes & {'2322', '2339', '2345', '2353', '2554'}:
+                    raise ProviderResponseValidationError('Candidate dashboard has a type contract mismatch')
+                raise ProviderResponseValidationError('Candidate dashboard typecheck failed')
+            raise ProviderResponseValidationError('Candidate TypeScript syntax check failed')
 
 
 class AuditedProvider:
@@ -212,7 +402,7 @@ def runtime_for_scope(root, provider, extended_provider=None):
             {**workspace.read(path),'path':path,'protected':path in cfg['protected']} for path in cfg['files']]}
         SourceWindowProvider(provider,root,cfg['source_views']).project(json.dumps(preliminary))
     driver = cfg.get('test_driver', 'tests/run.mjs')
-    if driver not in {'tests/run.mjs', 'tests/frontend-run.mjs', 'tests/visual-run.mjs'} or driver not in cfg['protected']:
+    if driver not in {'tests/run.mjs', 'tests/frontend-run.mjs', 'tests/visual-run.mjs', 'tests/retention-preview.acceptance.mjs'} or driver not in cfg['protected']:
         raise ValueError('Registered protected test driver required')
     resource = cfg.get('resource', 'workspace:e2e')
     target = cfg.get('source_target', 'source:e2e')

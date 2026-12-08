@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { request } from './api';
 import SpecificationReview from './SpecificationReview';
 import CodingHistory from './CodingHistory';
+import CodingGoal from './CodingGoal';
 import type {
   Dashboard,
   Message,
@@ -390,6 +391,7 @@ export default function ConversationPanel({
                     : 'Send to model'}
               </button>
             </form>
+            <CodingGoal key={`${project}:${conversation}`} project={project} conversation={conversation} />
             <section className="model-turns">
               <h3>Project specifications</h3>
               <p>

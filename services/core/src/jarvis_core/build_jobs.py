@@ -299,9 +299,84 @@ class BuildJobs:
         with core.transaction():
             core.db.execute('UPDATE build_cycles SET state=? WHERE job=? AND cycle=?',
                             ('review' if response['state']=='ready' else response['state'],job['id'],job['cycle']))
-        if response['state'] != 'ready': return 'failed', response['error'] or response['state']
+        if response['state'] != 'ready':
+            if self._continue_invalid_candidate(core, actor, job, response, diagnostic):
+                return 'queued', 'candidate_validation_correction'
+            if cfg['provider'].startswith('catalogue_auto_'):
+                if response['error'] == 'invalid_model_response':
+                    return 'budget_limited', 'candidate_validation_checkpoint'
+                if response['error'] == 'provider_output_limit':
+                    return 'budget_limited', 'candidate_output_checkpoint'
+            return 'failed', response['error'] or response['state']
         self._update(core, job['id'], phase='review')
         return 'queued', 'proposal_ready'
+
+    def _continue_invalid_candidate(self, core, actor, job, response, diagnostic):
+        """Keep a confirmed invalid or truncated response in the same approved job."""
+        cfg = job['config']
+        if (not cfg['provider'].startswith('catalogue_auto_') or cfg.get('context_mode') == 'retrieve'
+                or response['state'] != 'failed'
+                or response['error'] not in {'invalid_model_response', 'provider_output_limit'}):
+            return False
+        with core.transaction():
+            current = self.get(core, actor, job['id'])
+            if (current['control'] or current['steps'] >= cfg['max_steps']
+                    or core.clock() >= current['deadline']):
+                return False
+            if (current['cycle'] >= cfg['max_cycles'] or current['calls'] >= cfg['max_calls']):
+                if not self._reserve_candidate_window(core, actor, current):
+                    return False
+            retry = {
+                'proposal': response['id'], 'context_sha256': response['context_sha256'],
+                'failure': response['error'], 'validation_failure': response['validation_failure'],
+                'skill_bindings': {skill['name']: skill['sha256'] for skill in response['context']['skills']},
+                'interpretation': 'Correct the recorded validation failure within the original goal and file scope.',
+            }
+            guidance = {
+                'candidate_dashboard_typecheck': 'Check imports, declared types, and variable scope. Prefer a smaller edit and preserve existing declarations.',
+                'candidate_dashboard_unresolved_symbol': 'Check existing imports and variable scope. Preserve declarations and use symbols available at the edit location.',
+                'candidate_dashboard_type_contract': 'Check existing interfaces and method signatures. Keep callback arguments and return types compatible at every call site.',
+                'candidate_typescript_syntax': 'Use literal replacement source with no diff markers. Preserve surrounding delimiters and line endings.',
+                'line_anchor_json': 'Return one valid JSON object matching the supplied edit schema. Use JSON-escaped strings for replacement text and omit Markdown fences and commentary.',
+                'line_anchor_out_of_scope': 'Use only the explicitly listed editable ranges and the numbered lines in those excerpts.',
+            }.get(response['validation_failure'])
+            if guidance:
+                retry['correction_guidance'] = guidance
+            if response['error'] == 'provider_output_limit':
+                retry['correction_guidance'] = (
+                    'The previous response was truncated. Break the change into small disjoint edits. '
+                    'Return only the required patch JSON with a short summary. Avoid rewriting unchanged '
+                    'blocks or repeating the requirements. Preserve every acceptance criterion.')
+            correction = {**diagnostic, 'generation_retry': retry}
+            cycle = current['cycle'] + 1
+            core.db.execute('INSERT INTO build_cycles(job,cycle,baseline_task,diagnostics,state) VALUES(?,?,?,?,?)',
+                (job['id'], cycle, job['baseline_task'], encode(correction), 'propose'))
+            core.db.execute("UPDATE build_jobs SET cycle=?,proposal=NULL,phase='propose' WHERE id=?", (cycle, job['id']))
+            core._event(job['project'], 'build_job.candidate_validation_correction', job['id'])
+        return True
+
+    def _reserve_candidate_window(self, core, actor, job):
+        """Reserve another worker window only from the existing standing connection."""
+        row = core.db.execute("""SELECT c.* FROM coding_connections c
+            JOIN coding_delegated_tasks d ON d.connection=c.id
+            WHERE d.job=? AND c.project=? AND c.owner=?""",
+            (job['id'], job['project'], actor)).fetchone()
+        if row is None or row['state'] != 'active' or row['expires'] <= core.clock():
+            return False
+        if core._owned(actor, job['project'])['version'] != row['policy_version']:
+            return False
+        template = json.loads(row['config'])
+        cfg = job['config']
+        if (template['provider'] != cfg['provider'] or template['binding_sha256'] != cfg['binding_sha256']
+                or row['total_calls'] - row['reserved_calls'] < template['max_calls']):
+            return False
+        cfg = {**cfg, 'max_calls': cfg['max_calls'] + template['max_calls'],
+               'max_cycles': cfg['max_cycles'] + template['max_cycles']}
+        core.db.execute('UPDATE coding_connections SET reserved_calls=reserved_calls+? WHERE id=?',
+                        (template['max_calls'], row['id']))
+        core.db.execute('UPDATE build_jobs SET config=? WHERE id=?', (encode(cfg), job['id']))
+        core._event(job['project'], 'build_job.candidate_window_reserved', job['id'])
+        return True
 
     def accept(self, core, actor, job_id, context_sha256, response_sha256):
         with core.transaction():
@@ -486,7 +561,12 @@ class BuildJobs:
             retained = json.loads(previous['diagnostics'] or '{}')
             cycle_data = {**data, **{key:retained[key] for key in ('context_task','generation_retry') if key in retained}}
             core.db.execute("UPDATE build_cycles SET diagnostics=?,state='failed_retest' WHERE job=? AND cycle=?", (encode(cycle_data),job['id'],job['cycle']))
-            if job['cycle'] >= cfg['max_cycles'] or job['calls'] >= cfg['max_calls']: return 'budget_limited', 'repair_cycle_or_call_budget'
+            if job['cycle'] >= cfg['max_cycles'] or job['calls'] >= cfg['max_calls']:
+                current = self.get(core, actor, job['id'])
+                if (not cfg['provider'].startswith('catalogue_auto_') or current['control']
+                        or current['steps'] >= cfg['max_steps'] or core.clock() >= current['deadline']
+                        or not self._reserve_candidate_window(core, actor, current)):
+                    return 'budget_limited', 'repair_cycle_or_call_budget'
             cycle = job['cycle']+1
             next_phase = 'retrieve' if cfg.get('context_mode') == 'retrieve' else 'propose'
             core.db.execute("INSERT INTO build_cycles(job,cycle,baseline_task,diagnostics,state) VALUES(?,?,?,?,?)", (job['id'],cycle,last['task_id'],encode(data),next_phase))
@@ -523,8 +603,11 @@ class BuildJobs:
                 raise Conflict('Only the exact failed generation may be reviewed for retry')
             failed=self.runtime.get(core,actor,proposal)
             unknown_outcome = failed['error'] in {'generation_failed','provider_timeout','provider_connection_failed'}
+            auto_payload_rejection = (failed['error'] in {'provider_http_413','context_budget_exceeded'}
+                                      and cfg['provider'].startswith('catalogue_auto_'))
             if (failed['state']!='failed' or failed['context_sha256']!=context_sha256
                     or (failed['error'] not in {'invalid_model_response','provider_output_limit','provider_http_429','provider_http_503'}
+                        and not auto_payload_rejection
                         and not (unknown_outcome and acknowledge_unknown_outcome))):
                 raise Conflict('Uncertain or unrelated generation requires inspection, not retry')
             if (core.clock()>=job['deadline'] or job['steps']>=cfg['max_steps']
@@ -551,6 +634,10 @@ class BuildJobs:
                 cfg = {**cfg, 'provider': replacement_provider,
                     'binding_sha256': self.binding(core, actor, job['project'], cfg['resource'], cfg['profile'], replacement_provider)}
             diagnostic=self.diagnostic(core,actor,job,job['baseline_task'])
+            prior_review=(failed['context'].get('diagnostics') or {}).get('proposal_review')
+            if isinstance(prior_review,dict):
+                diagnostic['proposal_review']={key:prior_review[key] for key in
+                    ('proposal','context_sha256','response_sha256','feedback','interpretation') if key in prior_review}
             diagnostic['generation_retry']={'proposal':proposal,'context_sha256':context_sha256,
                 'skill_bindings':{s['name']:s['sha256'] for s in failed['context']['skills']},
                 'failure':failed['error'],'validation_failure':failed['validation_failure'],

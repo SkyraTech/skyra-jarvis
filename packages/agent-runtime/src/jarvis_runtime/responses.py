@@ -8,6 +8,10 @@ class ContextBudgetExceeded(ValueError):
         super().__init__('Outgoing source view exceeds reviewed byte cap')
 
 
+class ProviderResponseValidationError(ValueError):
+    """An adapter received a response that failed local validation."""
+
+
 class IncompleteResponse(ValueError):
     """A completed provider response without an acceptable final answer; never raw text."""
     def __init__(self, *, output_limited=False, usage=None):
@@ -25,6 +29,17 @@ def failure_usage(exc):
     except ValueError: return None
 
 VALIDATION_CODES = {
+    'Invalid line-anchored response JSON': 'line_anchor_json',
+    'Invalid line-anchored patch list': 'line_anchor_patch_list',
+    'Invalid line-anchored patch': 'line_anchor_patch_shape',
+    'Invalid patch line anchor': 'line_anchor_type',
+    'Patch line anchor outside editable source excerpt': 'line_anchor_out_of_scope',
+    'Line anchor is ambiguous in the snapshot': 'line_anchor_ambiguous',
+    'Candidate TypeScript syntax check failed': 'candidate_typescript_syntax',
+    'Candidate dashboard typecheck failed': 'candidate_dashboard_typecheck',
+    'Candidate dashboard has an unresolved symbol': 'candidate_dashboard_unresolved_symbol',
+    'Candidate dashboard has a type contract mismatch': 'candidate_dashboard_type_contract',
+    'Candidate syntax edits overlap': 'candidate_syntax_overlap',
     'Invalid response size': 'response_size',
     'Duplicate response key': 'duplicate_json_key',
     'Invalid JSON constant': 'nonfinite_json',
